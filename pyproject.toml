@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "grounded-critic"
+version = "0.1.0"
+description = "A propose, critique, revise verifier whose critic runs only when a deterministic external signal fired and only when its model family differs from the proposer's, both enforced in code."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Plerity, Inc." }]
+requires-python = ">=3.10"
+keywords = ["llm", "llm-as-a-judge", "critic", "verifier", "self-preference-bias", "guardrails", "evaluation"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Quality Assurance",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.urls]
+Homepage = "https://github.com/plerity/grounded-critic"
+Issues = "https://github.com/plerity/grounded-critic/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+grounded_critic = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
