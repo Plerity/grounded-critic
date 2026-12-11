@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+import itertools
+import re
 import string
+import sys
+import unicodedata
 
 import pytest
 
+import grounded_critic.family as family_module
 from grounded_critic import (
     KNOWN_FAMILIES,
     FamilyIndependenceError,
@@ -233,7 +239,6 @@ def test_one_makers_separate_lines_are_the_same_family(proposer: str, critic: st
         "tinyllama",
         "commander-7b",
         "command-line-helper",
-        "command",
         "gptq-model",
         "gpt4all-j",
         "gpt-j-6b",
@@ -256,7 +261,6 @@ def test_prefixes_match_only_at_a_name_boundary(tag: str) -> None:
 @pytest.mark.parametrize(
     "tag",
     [
-        "codegemma:7b",
         "grok-4",
         "grok",
         "xai",
@@ -611,7 +615,9 @@ class TestTokenSeparators:
         for sep in separators:
             name = f"deepseek{sep}qwen3"
             assert model_family(name) not in KNOWN_FAMILIES, repr(sep)
-            with pytest.raises(UnknownFamilyError):
+            # The refusal must come from seeing BOTH makers: a glued word (``deepseekqwen3``) is
+            # unknown too, but names no maker and gives no "more than one maker" message.
+            with pytest.raises(UnknownFamilyError, match="deepseek and alibaba"):
                 assert_independent(name, "claude-opus")
 
     def test_a_letter_or_digit_never_ends_a_token(self) -> None:
@@ -683,7 +689,7 @@ class TestMakersNamedByVariantsTheTableLeavesOut:
         with pytest.raises(UnknownFamilyError):
             assert_independent(name, "gemma3:27b")
 
-    @pytest.mark.parametrize("name", ["codegemma:7b", "xgemma"])
+    @pytest.mark.parametrize("name", ["xgemma", "gemmax:7b", "acmegemma"])
     def test_a_gemma_variant_alone_stays_unknown_not_google(self, name: str) -> None:
         assert model_family(name) not in KNOWN_FAMILIES
         with pytest.raises(UnknownFamilyError):
@@ -869,9 +875,12 @@ class TestInvisibleAndCompatibilityCharacters:
         for variant in self._variants():
             assert model_family(variant + "3:8b") == "alibaba", ascii(variant)
 
-    def test_a_zero_width_character_does_not_split_a_word(self) -> None:
-        name = "deepseek" + chr(0x200B) + "qwen3"  # removed, so one unknown word, not two makers
+    def test_a_zero_width_character_is_read_both_ways(self) -> None:
+        """Deleted (``qw`` + it + ``en`` is ``qwen``) and as a separator (``deepseek`` + it + ``qwen3`` is two words)."""
+        name = "deepseek" + chr(0x200B) + "qwen3"
         assert model_family(name) not in KNOWN_FAMILIES
+        with pytest.raises(UnknownFamilyError, match="deepseek and alibaba"):
+            assert_independent(name, "claude-opus")
 
     def test_nfkc_changes_a_lineage_key_and_a_lookup_alike(self) -> None:
         fullwidth_tune = "".join(chr(ord(c) - 0x21 + 0xFF01) for c in "acme-tune")
@@ -1084,3 +1093,513 @@ class TestDocumentedLimits:
 
     def test_provider_qualified_ids_are_not_parsed(self) -> None:
         assert model_family("anthropic.claude-3-5-sonnet-20240620-v1:0") not in KNOWN_FAMILIES
+
+
+# The tests below pin the 0.1.1 fixes. Every non-ASCII character is built with chr(), so
+# this file stays ASCII and each character is named where it is used.
+TRADEMARK = chr(0x2122)
+SERVICE_MARK = chr(0x2120)
+NUMERO = chr(0x2116)
+CELSIUS = chr(0x2103)
+REGISTERED = chr(0x00AE)
+DOTTED_CAPITAL_I = chr(0x0130)
+ZERO_WIDTH_SPACE = chr(0x200B)
+ENCLOSING_CIRCLE = chr(0x20DD)
+COMBINING_DIAERESIS = chr(0x0308)
+
+
+def _circled(word: str) -> str:
+    """``word`` (lowercase ASCII) in circled small letters, which NFKC maps back to single letters."""
+    return "".join(chr(0x24D0 + ord(c) - ord("a")) for c in word)
+
+
+class TestSymbolsAreSeparators:
+    """A symbol that NFKC spells out as several characters (a trademark sign) is typography, not part of the name."""
+
+    @pytest.mark.parametrize(
+        ("name", "family"),
+        [
+            (f"Llama{TRADEMARK} 3.1", "meta"),
+            (f"Gemma{TRADEMARK} 3", "google"),
+            (f"Claude{TRADEMARK} Opus", "anthropic"),
+            (f"Qwen{TRADEMARK}-7B", "alibaba"),
+            (f"Llama{SERVICE_MARK} 3", "meta"),
+            (f"Qwen{NUMERO}", "alibaba"),
+            (f"Gemini{CELSIUS}", "google"),
+            (f"Gemma{REGISTERED} 3", "google"),
+            (f"{TRADEMARK}Llama", "meta"),
+            (f"Llama{TRADEMARK}", "meta"),
+        ],
+    )
+    def test_the_maker_is_placed_through_the_sign(self, name: str, family: str) -> None:
+        assert model_family(name) == family
+        assert_independent(name, "gpt-4o")
+        assert_independent("gpt-4o", name)
+
+    def test_a_sign_does_not_hide_a_second_maker(self) -> None:
+        for name, makers in [
+            (f"deepseek-r1-distill-Qwen{TRADEMARK}-7b", "deepseek and alibaba"),
+            (f"llama3-Gemini{TRADEMARK}", "meta and google"),
+            (f"Qwen3{SERVICE_MARK}-Llama{TRADEMARK}-merge", "alibaba and meta"),
+        ]:
+            with pytest.raises(UnknownFamilyError, match=makers):
+                assert_independent(name, "claude-opus")
+
+    def test_a_sign_between_two_words_separates_them(self) -> None:
+        """``llama3`` + sign + ``qwen3``: NFKC alone would glue them into ``llama3tmqwen3``."""
+        with pytest.raises(UnknownFamilyError, match="meta and alibaba"):
+            assert_independent(f"llama3{TRADEMARK}qwen3", "claude-opus")
+
+    def test_a_symbol_that_nfkc_turns_into_one_letter_is_still_that_letter(self) -> None:
+        circled = _circled("qwen")
+        assert model_family(f"{circled}3:8b") == "alibaba"
+        with pytest.raises(UnknownFamilyError, match="deepseek and alibaba"):
+            assert_independent(f"deepseek-{circled}3", "claude-opus")
+
+
+class TestDottedCapitalI:
+    """A dotted capital I lowercases to ``i`` plus a combining mark; the mark must not survive."""
+
+    def test_a_name_with_dotted_capitals_is_placed(self) -> None:
+        assert model_family(f"GEM{DOTTED_CAPITAL_I}N{DOTTED_CAPITAL_I}-2.5-pro") == "google"
+        assert model_family(f"M{DOTTED_CAPITAL_I}STRAL:7b") == "mistral"
+        assert model_family(f"M{DOTTED_CAPITAL_I}STRAL:7b") == model_family("MISTRAL:7b")
+
+    @pytest.mark.parametrize(
+        ("name", "makers"),
+        [
+            (f"qwen3-GEM{DOTTED_CAPITAL_I}N{DOTTED_CAPITAL_I}-distill", "alibaba and google"),
+            (f"qwen3-M{DOTTED_CAPITAL_I}STRAL-tune", "alibaba and mistral"),
+            (f"llama3-ANTHROP{DOTTED_CAPITAL_I}C-tune", "meta and anthropic"),
+        ],
+    )
+    def test_a_second_maker_spelled_with_dotted_capitals_is_seen(self, name: str, makers: str) -> None:
+        with pytest.raises(UnknownFamilyError, match=makers):
+            assert_independent(name, "claude-opus")
+
+    def test_a_lineage_key_is_folded_the_same_way(self) -> None:
+        lineage = {f"M{DOTTED_CAPITAL_I}stral-tune": "gemma3"}
+        assert model_family("mistral-tune", lineage=lineage) == "google"
+
+
+class TestInvisibleCharactersAsTheOnlySeparator:
+    """An invisible (Cf) character is read as a separator and also deleted; a maker either reading finds counts."""
+
+    @staticmethod
+    def _format_characters() -> list[str]:
+        found = [chr(i) for i in range(sys.maxunicode + 1) if unicodedata.category(chr(i)) == "Cf"]
+        assert len(found) > 100  # the zero-width, soft-hyphen, bidi, word-joiner, BOM and tag characters, and more
+        return found
+
+    @pytest.mark.parametrize("code", [0x200B, 0x00AD, 0x2060, 0xFEFF, 0x2063, 0x200E, 0x200D])
+    def test_the_reported_names_are_refused(self, code: int) -> None:
+        name = f"llama3{chr(code)}qwen3-x"
+        assert model_family(name) not in KNOWN_FAMILIES
+        with pytest.raises(UnknownFamilyError, match="meta and alibaba"):
+            assert_independent(name, "claude-opus")
+        with pytest.raises(UnknownFamilyError, match="meta and alibaba"):
+            assert_independent("claude-opus", name)
+
+    def test_every_format_character_exposes_the_second_maker(self) -> None:
+        for char in self._format_characters():
+            for name, makers in [
+                (f"llama3{char}qwen3-x", "meta and alibaba"),
+                (f"gemma3{char}gpt-4o", "google and openai"),
+                (f"deepseek-r1-distill{char}qwen-7b", "deepseek and alibaba"),
+            ]:
+                with pytest.raises(UnknownFamilyError, match=makers):
+                    assert_independent(name, "claude-opus")
+
+    def test_every_format_character_inside_a_word_still_hides_nothing(self) -> None:
+        for char in self._format_characters():
+            assert model_family(f"qw{char}en3:8b") == "alibaba", ascii(char)
+            with pytest.raises(UnknownFamilyError, match="deepseek and alibaba"):
+                assert_independent(f"deepseek-r1-distill-qw{char}en-7b", "claude-opus")
+
+    def test_a_format_character_inside_one_makers_name_is_not_a_second_maker(self) -> None:
+        for char in self._format_characters():
+            assert model_family(f"qwen3{char}qwq") == "alibaba", ascii(char)
+            assert model_family(f"Qwen2.5{char}-7B-Instruct") == "alibaba", ascii(char)
+
+    def test_the_second_reading_never_places_a_name(self) -> None:
+        """``llama`` + invisible + ``x`` stays unknown: placing a name needs the deleted reading to say so."""
+        assert model_family(f"llama{ZERO_WIDTH_SPACE}x") not in KNOWN_FAMILIES
+
+
+class TestCamelCaseMakerWords:
+    """A maker word that has a capital inside it (``DeepSeek``, ``QwQ``) is still seen when glued to a capital."""
+
+    @pytest.mark.parametrize(
+        "word",
+        ["DeepSeekV3.1", "DeepSeekV3", "DeepSeekR1", "DeepSeekCoder", "DeepSeekMath", "DeepSeekChat", "DeepSeekOCR"],
+    )
+    @pytest.mark.parametrize("leading", ["Qwen3-8B", "Llama-3.1-8B", "gemma-3-12b", "Mistral-7B", "claude-opus"])
+    def test_a_glued_deepseek_is_a_second_maker(self, leading: str, word: str) -> None:
+        name = f"{leading}-{word}-Distill"
+        assert model_family(name) not in KNOWN_FAMILIES
+        with pytest.raises(UnknownFamilyError, match="more than one maker"):
+            assert_independent(name, "gpt-4o")
+
+    def test_the_reported_name_is_refused(self) -> None:
+        with pytest.raises(UnknownFamilyError, match="alibaba and deepseek"):
+            assert_independent("Qwen3-8B-DeepSeekV3.1-Distill", "claude-opus")
+
+    @pytest.mark.parametrize(
+        ("word", "makers"),
+        [
+            ("QwQ32B", "meta and alibaba"),
+            ("QwQ", "meta and alibaba"),
+            ("ChatGLM4", "meta and zhipu"),
+            ("GptOss", "meta and openai"),
+            ("PaliGemma", "meta and google"),
+            ("EmbeddingGemma", "meta and google"),
+            ("DeepSeekV3", "meta and deepseek"),
+            ("CommandR", "meta and cohere"),
+        ],
+    )
+    def test_a_maker_word_with_a_capital_inside_it_is_seen(self, word: str, makers: str) -> None:
+        with pytest.raises(UnknownFamilyError, match=makers):
+            assert_independent(f"llama3-Distill{word}", "claude-opus")
+
+    def test_a_word_that_ends_at_a_boundary_is_still_a_mention(self) -> None:
+        with pytest.raises(UnknownFamilyError, match="meta and deepseek"):
+            assert_independent("llama3-DistillDeepSeek-7B", "claude-opus")
+
+    def test_deepseek_alone_is_unchanged(self) -> None:
+        assert model_family("DeepSeek-V3") == "deepseek"
+        assert model_family("DeepSeek-R1-Distill-Llama-8B") not in KNOWN_FAMILIES  # two makers, as before
+        assert model_family("DeepSeekV3") not in KNOWN_FAMILIES  # glued to a capital it is not placed, as documented
+
+    def test_the_lowercase_glue_stays_unseen(self) -> None:
+        """Documented: with no capital there is no boundary to read."""
+        assert model_family("llama3-deepseekv3") == "meta"
+
+    def test_a_camel_scan_over_a_long_name_stays_fast(self) -> None:
+        name = ("DeepSeekV3" * 52)[:512]
+        assert model_family(name) not in KNOWN_FAMILIES
+
+
+class TestCamelBoundaryMutationGaps:
+    """Each case fails if one part of the camel-case rule or of the cleaning is removed."""
+
+    def test_an_enclosing_mark_is_removed_like_a_combining_mark(self) -> None:
+        name = f"llama3-qw{ENCLOSING_CIRCLE}en3"
+        assert unicodedata.category(ENCLOSING_CIRCLE) == "Me"
+        with pytest.raises(UnknownFamilyError, match="meta and alibaba"):
+            assert_independent(name, "claude-opus")
+
+    @pytest.mark.parametrize("name", ["llama3-R1Qwen3", "llama3-X9Qwen", "llama3-7bQwen"])
+    def test_a_boundary_after_a_digit_splits(self, name: str) -> None:
+        with pytest.raises(UnknownFamilyError, match="meta and alibaba"):
+            assert_independent(name, "claude-opus")
+
+    @pytest.mark.parametrize("name", ["llama3-DistillQWEN", "llama3-R1QWEN-7B", "llama3-DistillQWQ"])
+    def test_a_boundary_before_an_all_capitals_word_splits(self, name: str) -> None:
+        with pytest.raises(UnknownFamilyError, match="meta and alibaba"):
+            assert_independent(name, "claude-opus")
+
+    def test_the_camel_scan_reads_the_cleaned_name(self) -> None:
+        """A combining mark between ``Distill`` and ``Qwen`` would hide the boundary if the scan read the raw name."""
+        name = f"llama3-Distill{COMBINING_DIAERESIS}Qwen"
+        with pytest.raises(UnknownFamilyError, match="meta and alibaba"):
+            assert_independent(name, "claude-opus")
+
+    def test_a_boundary_needs_a_lowercase_letter_or_digit_before_it(self) -> None:
+        """An all-capitals run has no inner boundary, so a glued all-capitals maker is not seen (documented)."""
+        assert model_family("llama3-DISTILLQWEN") == "meta"
+        assert model_family("llama3-DISTILL-QWEN") not in KNOWN_FAMILIES  # a hyphen separates them
+
+
+class TestOpenAIPatternsHaveNoRedundantParts:
+    """The old and the simplified OpenAI patterns accept exactly the same strings."""
+
+    # 0.1.0 patterns, kept here verbatim; the optional hyphen and the dotted-number group changed nothing.
+    OLD_LEADING = r"(?:chat)?gpt-[0-9]+(?:\.[0-9]+)*o?(?![^\W_])"
+    OLD_MENTION = r"gpt-?[0-9]+(?:\.[0-9]+)*o?(?![^\W_])"
+
+    @staticmethod
+    def _inputs() -> Iterator[str]:
+        alphabet = ["-", ".", "4", "1", "o", "x", "_", " ", chr(0x00E9)]
+        for prefix in ("gpt", "chatgpt"):
+            yield prefix
+            for length in range(1, 6):
+                for suffix in itertools.product(alphabet, repeat=length):
+                    yield prefix + "".join(suffix)
+
+    def test_the_leading_pattern_is_equivalent_to_the_old_one(self) -> None:
+        new_patterns = [pattern for pattern, _ in family_module._EXACT_PATTERNS if pattern.startswith("(?:chat)?gpt-")]
+        assert new_patterns == [r"(?:chat)?gpt-[0-9]+o?(?![^\W_])"]
+        old, new = re.compile(self.OLD_LEADING), re.compile(new_patterns[0])
+        for text in self._inputs():
+            assert bool(old.match(text)) == bool(new.match(text)), repr(text)
+
+    def test_the_mention_patterns_accept_the_same_strings_as_the_old_ones(self) -> None:
+        openai = [pattern for pattern, maker in family_module._MENTION_PATTERNS if maker == "openai"]
+        assert len(openai) == 4  # chatgpt, gpt followed by a number, a bare gpt, the label
+        old = [
+            re.compile(p)
+            for p in (r"chatgpt(?![^\W\d_])", self.OLD_MENTION, r"gpt(?![^\W_])", r"openai(?![^\W\d_])")
+        ]
+        for text in self._inputs():
+            assert any(p.match(text) for p in old) == any(p.match(text) for p in openai), repr(text)
+
+    @pytest.mark.parametrize(
+        "name", ["gpt-4", "gpt-4o", "gpt-4.1", "gpt-4.1-mini", "gpt-5.2", "gpt4", "gpt4o", "gpt35", "gpt-4chan", "gpt4.1x"]
+    )
+    def test_the_documented_forms_behave_as_before(self, name: str) -> None:
+        with pytest.raises(UnknownFamilyError, match="meta and openai"):
+            assert_independent(f"llama3-{name}-merge", "claude-opus")
+
+
+class TestLineageKeyCollisions:
+    """Two keys that read as the same model once cleaned are refused, not silently merged."""
+
+    @pytest.mark.parametrize(
+        ("first", "second"),
+        [
+            (f"tune{ZERO_WIDTH_SPACE}-a", "tune-a"),
+            ("Tune", "tune:v2"),
+            (f"q{COMBINING_DIAERESIS}", "q"),
+            (f"M{DOTTED_CAPITAL_I}stral-tune", "mistral-tune"),
+            ("org/Tune", "org/tune:7b"),
+        ],
+    )
+    def test_colliding_keys_are_refused(self, first: str, second: str) -> None:
+        lineage = {first: "gemma3", second: "qwen3"}
+        with pytest.raises(ValueError, match="name the same model"):
+            model_family("x", lineage=lineage)
+        with pytest.raises(ValueError, match="name the same model"):
+            assert_independent("x", "gpt-4o", lineage=lineage)
+        with pytest.raises(ValueError, match="name the same model"):
+            register_lineage(lineage)
+        assert resolve_base_model("tune-a") is None  # nothing was stored
+
+    def test_a_collision_is_refused_even_when_both_bases_agree(self) -> None:
+        with pytest.raises(ValueError, match="name the same model"):
+            register_lineage({"Tune": "gemma3", "tune:v2": "gemma3"})
+
+    def test_distinct_keys_are_accepted(self) -> None:
+        register_lineage({"tune-a": "gemma3", "tune-b": "qwen3", "org/tune-a": "llama3"})
+        assert model_family("tune-a") == "google"
+        assert model_family("tune-b") == "alibaba"
+        assert model_family("org/tune-a") == "meta"
+
+    def test_the_registry_and_a_per_call_mapping_may_name_the_same_model(self) -> None:
+        """Documented: a per-call entry replaces the registry's. That is not a collision inside one mapping."""
+        register_lineage({"tune": "gemma3"})
+        assert model_family("tune", lineage={"Tune": "qwen3"}) == "alibaba"
+
+
+class TestNameLengthCap:
+    """A model name, a lineage key and a lineage base are refused above 512 characters."""
+
+    def test_a_name_at_the_cap_is_read(self) -> None:
+        name = "a" * 512
+        assert model_family(name) == name
+        with pytest.raises(UnknownFamilyError):
+            assert_independent(name, "gpt-4o")
+
+    def test_a_name_over_the_cap_is_refused_with_a_clear_error(self) -> None:
+        with pytest.raises(ValueError, match="513 characters long; names longer than 512 are refused"):
+            model_family("a" * 513)
+        with pytest.raises(ValueError, match="longer than 512"):
+            assert_independent("qwen3:8b", "gemma3" + "x" * 600)
+        with pytest.raises(ValueError, match="longer than 512"):
+            assert_independent("q" * 513, "gemma3")
+        with pytest.raises(ValueError, match="longer than 512"):
+            resolve_base_model("a" * 513)
+
+    def test_the_error_is_a_value_error_not_an_independence_error(self) -> None:
+        with pytest.raises(ValueError) as info:
+            model_family("a" * 513)
+        assert not isinstance(info.value, FamilyIndependenceError)
+
+    def test_a_long_name_never_resolves_to_a_family_by_truncation(self) -> None:
+        """The first 512 characters are a clean ``qwen3``; the rest is a second maker. It must not pass."""
+        with pytest.raises(ValueError):
+            assert_independent("qwen3-" + "x" * 600 + "-deepseek", "claude-opus")
+
+    def test_a_lineage_key_or_base_over_the_cap_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="longer than 512"):
+            register_lineage({"k" * 513: "gemma3"})
+        with pytest.raises(ValueError, match="longer than 512"):
+            register_lineage({"tune": "gemma3-" + "b" * 600})
+        assert resolve_base_model("tune") is None
+
+    def test_the_cap_counts_the_characters_given_not_what_normalization_makes_of_them(self) -> None:
+        expanding = chr(0xFDFA)  # NFKC spells it out as eighteen characters
+        assert len(unicodedata.normalize("NFKC", expanding)) > 10
+        assert model_family(expanding * 100) not in KNOWN_FAMILIES  # 100 characters in, thousands after NFKC: read
+
+    def test_a_non_string_is_still_a_type_error(self) -> None:
+        with pytest.raises(TypeError, match="model name must be a string"):
+            model_family(7)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="model name must be a string"):
+            assert_independent("qwen3", None)  # type: ignore[arg-type]
+
+
+class TestTableNamesAddedIn011:
+    """Names added to the table in 0.1.1, each confirmed on its maker's own page (see the README)."""
+
+    @pytest.mark.parametrize(
+        ("name", "family"),
+        [
+            ("gpt-image-1", "openai"),
+            ("gpt-image-1.5", "openai"),
+            ("gpt-realtime", "openai"),
+            ("gpt-realtime-2025-08-28", "openai"),
+            ("codex-mini-latest", "openai"),
+            ("text-embedding-3-large", "openai"),
+            ("text-embedding-3-small", "openai"),
+            ("whisper-1", "openai"),
+            ("davinci-002", "openai"),
+            ("babbage-002", "openai"),
+            ("text-davinci-003", "openai"),
+            ("codegemma", "google"),
+            ("codegemma:7b", "google"),
+            ("google/codegemma-7b", "google"),
+            ("medgemma", "google"),
+            ("MedGemma-27b-it", "google"),
+            ("txgemma:9b", "google"),
+            ("open-mistral-7b", "mistral"),
+            ("open-mixtral-8x7b", "mistral"),
+            ("open-mixtral-8x22b", "mistral"),
+            ("open-mistral-nemo", "mistral"),
+            ("open-mistral-nemo-2407", "mistral"),
+            ("open-codestral-mamba", "mistral"),
+            ("mathstral", "mistral"),
+            ("mathstral:7b", "mistral"),
+            ("command", "cohere"),
+            ("command:latest", "cohere"),
+            ("command-light", "cohere"),
+            ("command-nightly", "cohere"),
+            ("command-light-nightly", "cohere"),
+            ("CohereLabs/c4ai-command-a-03-2025", "cohere"),
+            ("c4ai-command-a", "cohere"),
+            ("moonshot-v1-8k", "moonshot"),
+            ("moonshot-v1-128k-vision-preview", "moonshot"),
+            ("moonshot-v1-auto", "moonshot"),
+        ],
+    )
+    def test_the_name_is_placed(self, name: str, family: str) -> None:
+        assert model_family(name) == family
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "whisper-large-v3",  # only whisper-1 was confirmed
+            "whisper",
+            "davinci",
+            "babbage",
+            "text-embedding-ada-002",
+            "text-davinci-002",
+            "open-mistral",
+            "open-mixtral-8x9b",
+            "mamba-codestral-7b-v0.1",  # not on docs.mistral.ai/models
+            "command-z",
+            "command-line",
+            "gpt-imagery",
+            "gpt-realtimes",
+        ],
+    )
+    def test_a_neighbouring_name_that_was_not_confirmed_is_still_unknown(self, name: str) -> None:
+        assert model_family(name) not in KNOWN_FAMILIES
+
+    def test_command_counts_only_as_a_whole_name(self) -> None:
+        """``command`` is an ordinary word: in the middle of a name it must not read as a second maker."""
+        assert model_family("qwen3-command") == "alibaba"
+        assert model_family("qwen3-command-light") == "alibaba"
+        assert model_family("command-line-helper") not in KNOWN_FAMILIES
+
+    def test_the_new_names_take_part_in_the_second_maker_check(self) -> None:
+        with pytest.raises(UnknownFamilyError, match="alibaba and mistral"):
+            assert_independent("qwen3-open-mistral-7b-merge", "claude-opus")
+        with pytest.raises(UnknownFamilyError, match="alibaba and openai"):
+            assert_independent("qwen3-whisper-1-tune", "claude-opus")
+        with pytest.raises(SameFamilyError):
+            assert_independent("codegemma:7b", "gemini-2.5-pro")
+        with pytest.raises(SameFamilyError):
+            assert_independent("open-mixtral-8x7b", "mistral-large")
+        assert_independent("moonshot-v1-8k", "claude-opus")
+
+
+class TestCamelEdgeCases:
+    """Edges of the camel-case rule, of the symbol rule and of the helper that cuts a name at the boundaries."""
+
+    @pytest.mark.parametrize(
+        ("name", "makers"),
+        [
+            ("llama3-DistillAnthropic", "meta and anthropic"),  # the capital is an A
+            ("llama3-DistillZhipu", "meta and zhipu"),  # the capital is a Z
+            ("llama3-DistillaQwen", "meta and alibaba"),  # the letter before it is an a
+            ("llama3-DistillzQwen", "meta and alibaba"),  # ... a z
+            ("llama3-V0Qwen", "meta and alibaba"),  # ... a 0
+            ("llama3-V9Qwen", "meta and alibaba"),  # ... a 9
+        ],
+    )
+    def test_the_boundary_holds_at_the_edge_letters_and_digits(self, name: str, makers: str) -> None:
+        with pytest.raises(UnknownFamilyError, match=makers):
+            assert_independent(name, "claude-opus")
+
+    @pytest.mark.parametrize("name", ["llama3-VQwen", "llama3ZQwen", "llama3AQwen", "llama3-DISTILLQwen"])
+    def test_a_capital_after_a_capital_does_not_start_a_word(self, name: str) -> None:
+        """Documented: an upper-case run is one word, so the glued second maker is not seen."""
+        assert model_family(name) in KNOWN_FAMILIES
+
+    def test_a_hyphen_still_separates_a_capital(self) -> None:
+        assert model_family("llama3-V-Qwen3") not in KNOWN_FAMILIES
+
+    @pytest.mark.parametrize("code", [0x20A8, 0xFDFC])
+    def test_the_currency_symbols_are_spelled_out_by_nfkc(self, code: int) -> None:
+        char = chr(code)
+        assert unicodedata.category(char) == "Sc"
+        assert len(unicodedata.normalize("NFKC", char)) > 1
+
+    @pytest.mark.parametrize(
+        ("name", "family"),
+        [
+            (f"Llama{chr(0x20A8)}", "meta"),
+            (f"Qwen{chr(0xFDFC)}", "alibaba"),
+            (f"Gemma{chr(0x20A8)} 3", "google"),
+            (f"Gemma{chr(0xFDFC)}3", "google"),
+        ],
+    )
+    def test_a_currency_symbol_that_nfkc_spells_out_is_a_separator(self, name: str, family: str) -> None:
+        assert model_family(name) == family
+
+    @pytest.mark.parametrize("word", ["Chatgpt", "Acmegemma", "Google3", "Chatgpt4", "Openai2"])
+    def test_a_glued_mention_only_word_is_a_second_maker(self, word: str) -> None:
+        with pytest.raises(UnknownFamilyError, match="more than one maker"):
+            assert_independent(f"llama3-Distill{word}", "claude-opus")
+
+    @pytest.mark.parametrize("name", ["llama3-DistillOpenAI-7b", "llama3-DistillOpenAI3-7b", "llama3-R1OpenAI-x"])
+    def test_a_glued_label_with_a_capital_inside_it_is_a_second_maker(self, name: str) -> None:
+        """``OpenAI`` has a boundary inside it, so cutting at every boundary alone would split it into ``open-ai``."""
+        with pytest.raises(UnknownFamilyError, match="meta and openai"):
+            assert_independent(name, "claude-opus")
+
+    def test_the_first_part_of_a_name_cut_at_its_boundaries_is_scanned(self) -> None:
+        """``CommandR`` is only ``command-r`` once cut; the cut comes first in this name, so it is the first part."""
+        with pytest.raises(UnknownFamilyError, match="cohere"):
+            assert_independent("CommandR-Llama-3", "claude-opus")
+        assert family_module._split_at("aBcD", [1, 3]) == ["a", "Bc", "D"]
+        assert family_module._split_at("abc", []) == ["abc"]
+        assert family_module._split_at("abc", [1]) == ["a", "bc"]
+
+    def test_a_word_may_end_at_the_fourth_next_boundary_but_not_the_fifth(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """No real maker word has more than one boundary inside it; made-up words pin how far the scan reaches."""
+
+        table = family_module._PATTERNS
+
+        def teach(word: str) -> None:  # the table plus exactly one made-up word
+            pattern = re.compile(word + r"(?![^\W\d_])")
+            monkeypatch.setattr(family_module, "_PATTERNS", (*table, (pattern, "acme")))
+
+        # Three boundaries inside the word (Bbb, Ccc, Ddd); the word ends at the fourth boundary (Eee).
+        teach("aaabbbcccddd")
+        assert "acme" in family_module._resolve("llama3-DistillAaaBbbCccDddEee", {})[1]
+        # Four boundaries inside the word: it would have to end at the fifth boundary, beyond the reach of four.
+        teach("aaabbbcccdddeee")
+        assert "acme" not in family_module._resolve("llama3-DistillAaaBbbCccDddEeeFff", {})[1]
+        # The same word written as a plain token needs no boundary at all.
+        assert "acme" in family_module._resolve("llama3-aaabbbcccdddeee", {})[1]

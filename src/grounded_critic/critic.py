@@ -20,11 +20,14 @@ an unknown decision all become ``"revise"`` with a reason.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+import http.client
+import io
 import json
 import math
-from typing import Any, Protocol
+from typing import IO, Any, Protocol
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -47,6 +50,90 @@ _DEFAULT_TIMEOUT_S = 120.0
 _MAX_TIMEOUT_S = 86_400.0
 #: Longest response body ``OllamaCritic`` reads (4 MiB); a longer one is an error.
 _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+#: Most of an HTTP error response's body kept on the ``HTTPError`` that ``critique`` raises (64 KiB).
+_MAX_ERROR_BODY_BYTES = 64 * 1024
+
+
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _origin(url: str) -> tuple[str, str, int | None]:
+    """``(scheme, host, port)`` of ``url``, lowercase, with the scheme's default port filled in."""
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    try:
+        port = parts.port
+    except ValueError:  # an unusable port: no origin can equal it
+        return scheme, (parts.hostname or "").lower(), -1
+    return scheme, (parts.hostname or "").lower(), port if port is not None else _DEFAULT_PORTS.get(scheme)
+
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follows a redirect only to the same scheme, host and port as the request it answers.
+
+    ``urllib`` would also follow a redirect to ``ftp://`` or to another host. The
+    draft is not sent on a redirect (the request that follows carries no body),
+    but the server should not be able to steer this process to another
+    protocol or machine. A refused redirect raises ``urllib.error.HTTPError``
+    with the redirect's status code.
+    """
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: http.client.HTTPMessage,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        if _origin(newurl) != _origin(req.full_url):
+            raise urllib.error.HTTPError(
+                req.full_url, code, "redirect to another scheme, host or port refused", headers, fp
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _buffered(error: urllib.error.HTTPError) -> urllib.error.HTTPError:
+    """An equal ``HTTPError`` whose body is the first 64 KiB of ``error``'s, read before its connection is closed.
+
+    Same URL, status, message and headers; ``fp`` is an in-memory buffer, so
+    ``read()`` returns the server's error text and no socket is left open.
+    """
+    try:
+        body = error.read(_MAX_ERROR_BODY_BYTES)
+    except (OSError, http.client.HTTPException, ValueError, AttributeError):  # reset, closed or no body at all
+        body = b""
+    error.close()
+    return urllib.error.HTTPError(error.filename, error.code, error.msg, error.hdrs, io.BytesIO(body))
+
+
+_REDIRECT_HOOKS = ("http_error_301", "http_error_302", "http_error_303", "http_error_307", "http_error_308")
+
+
+def _validated_handlers(handlers: Sequence[urllib.request.BaseHandler]) -> tuple[urllib.request.BaseHandler, ...]:
+    """The caller's extra ``urllib`` handlers as a tuple, or ``TypeError`` / ``ValueError``.
+
+    Each must be an instance (not a class) of ``urllib.request.BaseHandler``. A
+    handler that would take over redirects is refused, because redirects are what
+    the same-origin check guards: an ``HTTPRedirectHandler``, or any handler with an
+    ``http_error_301``, ``_302``, ``_303``, ``_307`` or ``_308`` method. This is a
+    guard against the obvious mistake, not a proof: a handler is trusted code and
+    can still send the request elsewhere in other ways.
+    """
+    if isinstance(handlers, (str, bytes)) or not isinstance(handlers, Sequence):
+        raise TypeError("handlers must be a list or tuple of urllib.request.BaseHandler instances")
+    for handler in handlers:
+        if not isinstance(handler, urllib.request.BaseHandler):
+            raise TypeError(f"handlers must be urllib.request.BaseHandler instances, got {type(handler).__name__}")
+        if isinstance(handler, urllib.request.HTTPRedirectHandler) or any(
+            hasattr(handler, hook) for hook in _REDIRECT_HOOKS
+        ):
+            raise ValueError(
+                f"handler {type(handler).__name__} would take over redirects, which OllamaCritic restricts to "
+                "the same scheme, host and port; pass handlers that do not handle redirects"
+            )
+    return tuple(handlers)
 
 
 def _is_number(value: object) -> bool:
@@ -175,11 +262,12 @@ class OllamaCritic:
     ``base_url`` must be an ``http`` or ``https`` URL without credentials, a
     query or a fragment (any other scheme, such as ``file``, is refused).
 
-    **What is sent**, as one JSON ``POST`` to ``<base_url>/api/chat`` and to that
-    server only: the model name, one ``user`` message holding the whole prompt
-    (the instructions, the signal summaries, the draft and, when given, the
-    ``trajectory_summary``), ``"stream": false``, ``"format": "json"`` and
-    ``options.temperature``. No credential or other field is added.
+    **What is sent**, as one JSON ``POST`` to ``<base_url>/api/chat`` (and, with
+    no extra ``handlers``, to that server only): the model name, one ``user``
+    message holding the whole prompt (the instructions, the signal summaries, the
+    draft and, when given, the ``trajectory_summary``), ``"stream": false``,
+    ``"format": "json"`` and ``options.temperature``. By default no credential or
+    other field is added; a handler you pass can add anything (see below).
 
     **What comes back** is read up to 4 MiB; a longer response raises
     ``ValueError``. A transport failure (connection refused, timeout, an HTTP
@@ -192,11 +280,36 @@ class OllamaCritic:
     the whole call: a server that keeps sending slowly can take longer, up to
     the size limit.
 
-    ``urllib`` follows redirects. A redirect response from the server is followed
-    with a request that carries no body (and a ``307`` or ``308`` is raised as an
-    error instead), so the draft is sent only to ``base_url``. ``urllib`` also
-    honours the standard ``<scheme>_proxy`` environment variables, which it reads
-    when it builds its default opener at the first request in the process.
+    A redirect is followed only when it leads to the same scheme, host and port
+    as the request; a redirect to another host, port or scheme (``ftp://``)
+    raises ``urllib.error.HTTPError``. An allowed redirect is followed with a
+    request that carries no body (and a ``307`` or ``308`` is raised as an error
+    instead), so with no extra ``handlers`` the draft is sent only to ``base_url``.
+    An ``HTTPError`` that escapes ``critique`` (a redirect refused, an error
+    status) keeps the server's error text: the first 64 KiB of the body are read
+    and the connection is closed, and the error you get carries them in an
+    in-memory ``fp``, so ``read()`` returns them. As with any ``HTTPError``, close
+    it (``error.close()``, or use it in a ``with`` block) when you are done.
+
+    **Proxies and openers.** ``urllib`` honours the standard ``<scheme>_proxy``
+    environment variables, which it reads when this class builds its opener, on
+    every ``critique`` call. This class builds its own opener on every call and does
+    **not** consult one installed with ``urllib.request.install_opener`` (0.1.0
+    did). To change how the request is made, for example to keep a local server
+    off ``http_proxy``, pass ``handlers`` (a list or tuple of ``urllib.request``
+    handler instances), such as ``handlers=[urllib.request.ProxyHandler({})]``, or
+    set ``no_proxy`` to the exact host string. The handlers are added to the
+    default ones and replace a default of the same kind (a ``ProxyHandler``
+    replaces the default ``ProxyHandler``); the same handler objects are used for
+    every call. **Handlers are trusted code that you supply.** The library refuses
+    the obvious ways to take over redirects (an ``HTTPRedirectHandler``, or
+    anything with an ``http_error_301``, ``_302``, ``_303``, ``_307`` or ``_308``
+    method) with ``ValueError`` and a non-handler with ``TypeError``, but it does
+    not and cannot check what a handler does: a ``ProxyHandler`` sends the request
+    to its proxy, a handler can rewrite the URL or add headers or credentials, and
+    an ``HTTPErrorProcessor`` can follow redirects itself. With no extra handlers
+    the same-origin check applies to every redirect; with handlers, what is sent
+    where is up to them.
     """
 
     def __init__(
@@ -206,6 +319,7 @@ class OllamaCritic:
         base_url: str = DEFAULT_OLLAMA_URL,
         temperature: float = 0.0,
         timeout_s: float = _DEFAULT_TIMEOUT_S,
+        handlers: Sequence[urllib.request.BaseHandler] = (),
     ) -> None:
         if not isinstance(model, str) or not model.strip():
             raise ValueError("model must be a non-empty string")
@@ -220,6 +334,7 @@ class OllamaCritic:
             raise ValueError(f"timeout_s must be a number > 0 and <= {_MAX_TIMEOUT_S:g}, got {timeout_s!r}")
         if not _is_finite_number(temperature):
             raise ValueError(f"temperature must be a finite number, got {temperature!r}")
+        self._handlers = _validated_handlers(handlers)
         self.model = model
         self._base_url = base_url.rstrip("/")
         self._temperature = temperature
@@ -247,9 +362,15 @@ class OllamaCritic:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        # The scheme was checked in __init__, so this cannot open a file: URL.
-        with urllib.request.urlopen(request, timeout=self._timeout_s) as response:  # nosec B310
-            body = response.read(_MAX_RESPONSE_BYTES + 1)
+        # The scheme was checked in __init__, so this cannot open a file: URL, and a
+        # redirect is followed only within the same scheme, host and port. The opener is
+        # built here, not taken from install_opener: it holds the caller's handlers and ours.
+        opener = urllib.request.build_opener(*self._handlers, _SameOriginRedirectHandler())
+        try:
+            with opener.open(request, timeout=self._timeout_s) as response:  # nosec B310
+                body = response.read(_MAX_RESPONSE_BYTES + 1)
+        except urllib.error.HTTPError as error:
+            raise _buffered(error) from None
         if len(body) > _MAX_RESPONSE_BYTES:
             raise ValueError(f"critic server response is larger than {_MAX_RESPONSE_BYTES} bytes")
         try:

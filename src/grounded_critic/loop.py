@@ -19,7 +19,9 @@ Two more rules shape the loop. For a multi-step output the loop accepts a
 ``trajectory_summary`` parameter and passes it to the critic as given; it does
 not check that the text is a summary or how long it is, so condensing a
 trajectory is the caller's job. And a critic that returns a decision outside
-``accept``/``revise``/``reject`` is read as ``revise``, never ``accept``.
+``accept``/``revise``/``reject`` is read as ``revise``, never ``accept``. The
+``reasons`` of a custom critic are normalized: one string is one reason and
+``None`` is none.
 
 The loop performs one piece of I/O, the call to ``critic.critique(...)``,
 whatever that critic does. It writes nothing, and it never changes the draft:
@@ -29,7 +31,7 @@ step itself; the verdict says whether a revision is warranted.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 from grounded_critic.budget import DEFAULT_BUDGET_POLICY, BudgetPolicy
@@ -44,6 +46,21 @@ UNGROUNDED_ACCEPT_REASON = (
     "no external signal fired; a critique with no external evidence is not performed, "
     "so the draft was accepted without invoking the critic"
 )
+
+
+def _reasons_of(value: object) -> tuple[str, ...]:
+    """The reasons a custom critic returned, as a tuple of strings.
+
+    A list, tuple or other iterable is read item by item (each item through
+    ``str``); a single string (or bytes, or a mapping) is one reason, not one
+    per character or key; ``None`` is no reason; any other value is one reason
+    through ``str``.
+    """
+    if value is None:
+        return ()
+    if isinstance(value, (str, bytes, Mapping)) or not isinstance(value, Iterable):
+        return (str(value),)
+    return tuple(str(item) for item in value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +109,13 @@ class VerifierLoop:
             grounded_critic.family.FamilyIndependenceError: the critic is the
                 same family as the proposer, or a family cannot be determined.
                 Raised before the critic is called.
+            ValueError: a model name (or a lineage key or base) is longer than
+                512 characters, a lineage loops back on itself or runs over 8
+                hops, or two lineage keys read as the same model. Raised before
+                the critic is called.
+            TypeError: a model name is not a string, ``lineage`` is not a
+                mapping, or the signal provider returns something that is not a
+                :class:`~grounded_critic.signals.Signal`.
         """
         signals = tuple(signal_provider.collect())
         for signal in signals:
@@ -120,7 +144,7 @@ class VerifierLoop:
         critic_verdict = self.critic.critique(draft, [s.summary() for s in signals], trajectory_summary)
 
         decision = critic_verdict.decision
-        reasons = tuple(critic_verdict.reasons)
+        reasons = _reasons_of(critic_verdict.reasons)
         if decision not in DECISIONS:
             # A custom critic may return anything; an unknown decision is
             # never read as acceptance.

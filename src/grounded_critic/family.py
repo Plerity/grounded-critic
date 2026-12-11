@@ -72,6 +72,16 @@ __all__ = [
 _FAMILY_PREFIXES: tuple[tuple[str, str], ...] = (
     ("gpt-oss", "openai"),
     ("gpt-audio", "openai"),
+    # Added in 0.1.1, each on OpenAI's own model pages (developers.openai.com/api/docs/models/all
+    # and /models/<id>; text-davinci-003 on /api/docs/deprecations), checked 2026-12-10.
+    ("gpt-image", "openai"),
+    ("gpt-realtime", "openai"),
+    ("codex-mini", "openai"),
+    ("text-embedding-3", "openai"),
+    ("whisper-1", "openai"),
+    ("davinci-002", "openai"),
+    ("babbage-002", "openai"),
+    ("text-davinci-003", "openai"),
     ("qwq", "alibaba"),
     ("qwen", "alibaba"),
     ("qvq", "alibaba"),
@@ -83,6 +93,10 @@ _FAMILY_PREFIXES: tuple[tuple[str, str], ...] = (
     ("dolphingemma", "google"),
     ("translategemma", "google"),
     ("t5gemma", "google"),
+    # Added in 0.1.1: deepmind.google/models/gemma/{codegemma,medgemma,txgemma}/ (checked 2026-12-10).
+    ("codegemma", "google"),
+    ("medgemma", "google"),
+    ("txgemma", "google"),
     ("gemma", "google"),
     ("gemini", "google"),
     ("codellama", "meta"),
@@ -93,6 +107,13 @@ _FAMILY_PREFIXES: tuple[tuple[str, str], ...] = (
     ("nemotron", "nvidia"),
     ("chatglm", "zhipu"),
     ("glm", "zhipu"),
+    # Added in 0.1.1: the ids on docs.mistral.ai/models (checked 2026-12-10).
+    ("open-mistral-7b", "mistral"),
+    ("open-mistral-nemo", "mistral"),
+    ("open-mixtral-8x7b", "mistral"),
+    ("open-mixtral-8x22b", "mistral"),
+    ("open-codestral-mamba", "mistral"),
+    ("mathstral", "mistral"),
     ("mixtral", "mistral"),
     ("ministral", "mistral"),
     ("devstral", "mistral"),
@@ -106,9 +127,16 @@ _FAMILY_PREFIXES: tuple[tuple[str, str], ...] = (
     ("olmo", "ai2"),
     ("molmo", "ai2"),
     ("c4ai-command-r", "cohere"),
+    # Added in 0.1.1: the Hugging Face page CohereLabs/c4ai-command-a-03-2025 ("built by Cohere")
+    # and docs.cohere.com/docs/models, which lists command, command-light and command-nightly
+    # (checked 2026-12-10).
+    ("c4ai-command-a", "cohere"),
     ("aya", "cohere"),
     ("claude", "anthropic"),
     ("kimi", "moonshot"),
+    # Added in 0.1.1: platform.kimi.ai/docs/models.md lists moonshot-v1-8k and the other
+    # moonshot-v1 ids (checked 2026-12-10).
+    ("moonshot-v1", "moonshot"),
 )
 
 #: The maker labels themselves, accepted as a declared family (a whole name, not
@@ -143,12 +171,17 @@ _MAKER_LABELS: tuple[str, ...] = (
 #:   and so on. The pattern covers the whole leading token: a digit or a letter
 #:   right after ``o<n>`` (``o365``, ``o3d``) does not match, and a short prefix
 #:   such as ``o3`` is never tested with ``startswith``.
-#: * ``command``: Cohere's ``command-r`` and ``command-a`` models.
+#: * ``command``: Cohere's ``command-r`` and ``command-a`` models, and (added in
+#:   0.1.1) the whole names ``command``, ``command-light``, ``command-nightly`` and
+#:   ``command-light-nightly`` listed on docs.cohere.com/docs/models (checked
+#:   2026-12-10). The ``^`` matters: ``command`` is also an ordinary word, so it counts
+#:   only as the whole name, never in the middle of one.
 _EXACT_PATTERNS: tuple[tuple[str, str], ...] = (
     (r"(?:chat)?gpt$", "openai"),
-    (r"(?:chat)?gpt-[0-9]+(?:\.[0-9]+)*o?(?![^\W_])", "openai"),
+    (r"(?:chat)?gpt-[0-9]+o?(?![^\W_])", "openai"),
     (r"o[1-9][0-9]?(?![^\W_])", "openai"),
     (r"command-[ar](?![^\W\d_])", "cohere"),
+    (r"^command(?:-light)?(?:-nightly)?$", "cohere"),
     *((re.escape(label) + "$", label) for label in _MAKER_LABELS),
 )
 
@@ -170,14 +203,14 @@ KNOWN_FAMILIES: frozenset[str] = frozenset(family for _, family in _PATTERNS)
 #:   variant, including ones the table leaves out): Google;
 #: * a maker label as a token anywhere in the name (``qwen3-openai-tune``).
 #:
-#: A name that *begins* with such a token is still unknown (``codegemma:7b``,
+#: A name that *begins* with such a token is still unknown (``acmegemma:7b``,
 #: ``meta-foo``); a name that begins with a known family and also contains one is
 #: refused as mentioning two makers. A word such as ``dolphin`` (which contains
 #: ``phi``) is not a mention: only a whole token counts.
 _MENTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"[^\W_]*gemma(?![^\W\d_])"), "google"),
     (re.compile(r"chatgpt(?![^\W\d_])"), "openai"),
-    (re.compile(r"gpt-?[0-9]+(?:\.[0-9]+)*o?(?![^\W_])"), "openai"),
+    (re.compile(r"gpt[0-9]+o?(?![^\W_])"), "openai"),
     (re.compile(r"gpt(?![^\W_])"), "openai"),
     *((re.compile(re.escape(label) + r"(?![^\W\d_])"), label) for label in _MAKER_LABELS),
 )
@@ -199,30 +232,102 @@ class SameFamilyError(FamilyIndependenceError):
     """Raised when the proposer and the critic resolve to the same family."""
 
 
+#: Longest model name (or lineage key or base) accepted, in characters. A real name is
+#: well under 200; the cap keeps the per-character scans cheap and is refused with a
+#: ``ValueError`` rather than truncated, because a truncated name could hide a maker.
+_MAX_NAME_LENGTH = 512
+
+#: How many camel-case boundaries after a token start the camel scan may skip over to
+#: end a maker word at a boundary (``DeepSeek`` has one inside it, so it needs two).
+_CAMEL_REACH = 4
+
+
+def _check_name(model: str) -> None:
+    """Raise unless ``model`` is a string of at most ``_MAX_NAME_LENGTH`` characters."""
+    if not isinstance(model, str):
+        raise TypeError(f"model name must be a string, got {type(model).__name__}")
+    if len(model) > _MAX_NAME_LENGTH:
+        raise ValueError(
+            f"model name is {len(model)} characters long; names longer than {_MAX_NAME_LENGTH} are refused "
+            "(a real model name is far shorter, and a cut-down name could hide a maker)"
+        )
+
+
+def _fold(model: str, invisible: str = "") -> str:
+    """Lowercase ``_clean(model, invisible)``, cleaned again because ``lower()`` can create a combining mark.
+
+    A dotted capital I (U+0130) lowercases to ``i`` plus a combining dot above,
+    so the second cleaning is what keeps ``GEM`` + that letter + ``N`` +
+    that letter a ``gemini``.
+    """
+    return _clean(_clean(model, invisible).lower(), invisible)
+
+
 def _split_tag(model: str) -> tuple[str, str]:
     """``(key, tag)``: lowercase; the key keeps the ``org/`` path, the tag is what follows ``:``.
 
     Only the last path segment is split, so a registry host with a port
     (``localhost:5000/library/qwen3:8b``) keeps its path.
     """
-    head, slash, last = _clean(model).strip().lower().rpartition("/")
+    _check_name(model)
+    head, slash, last = _fold(model).strip().rpartition("/")
     name, _, tag = last.partition(":")
     return f"{head}{slash}{name}", tag
 
 
-def _clean(model: str) -> str:
-    """NFKC-normalize ``model`` and drop invisible and combining characters (Unicode ``Cf``, ``Mn``, ``Me``).
+def _clean(model: str, invisible: str = "") -> str:
+    """NFKC-normalize ``model``; drop combining marks; drop invisible characters or read them as ``invisible``.
 
     Full-width and mathematical-alphabet letters become ASCII, and a zero-width
-    space, a soft hyphen or a bidi mark inside a word no longer hides it. Look-alike
-    letters from another script (Cyrillic or Greek) are not touched.
+    space, a soft hyphen or a bidi mark inside a word no longer hides it. A
+    symbol that NFKC would spell out as several characters (a trademark sign
+    becomes ``TM``, a numero sign ``No``) is a separator, not part of the name; a
+    symbol that NFKC turns into one letter or digit (a circled ``Q``) is that
+    letter. Look-alike letters from another script (Cyrillic or Greek) are not
+    touched. ``invisible`` is what a format character (Unicode ``Cf``) becomes:
+    the empty string deletes it, a space makes it a separator.
     """
-    if not isinstance(model, str):
-        raise TypeError(f"model name must be a string, got {type(model).__name__}")
-    return "".join(c for c in unicodedata.normalize("NFKC", model) if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
+    if not model.isascii():
+        model = "".join(" " if _is_spelled_out_symbol(c) else c for c in model)
+    out: list[str] = []
+    for char in unicodedata.normalize("NFKC", model):
+        category = unicodedata.category(char)
+        if category == "Cf":
+            out.append(invisible)
+        elif category not in ("Mn", "Me"):
+            out.append(char)
+    return "".join(out)
 
 
-_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+def _is_spelled_out_symbol(char: str) -> bool:
+    """``True`` for an ``So``/``Sc`` symbol whose NFKC form is not one letter or digit.
+
+    The trademark sign, the numero sign and the degree-Celsius sign are such symbols.
+    """
+    if unicodedata.category(char) not in ("So", "Sc"):
+        return False
+    spelled = unicodedata.normalize("NFKC", char)
+    return not (len(spelled) == 1 and spelled.isalnum())
+
+
+def _lower_with_cuts(cased: str, invisible: str) -> tuple[str, list[int]]:
+    """``(lowercase form of cased, camel-case boundary offsets in it)``.
+
+    A boundary is a lowercase ASCII letter or a digit directly followed by an
+    uppercase ASCII letter (``DistillQwen``, ``R1Qwen``, ``DistillQWEN``).
+    """
+    out: list[str] = []
+    cuts: list[int] = []
+    length = 0
+    previous = ""
+    for char in cased:
+        if "A" <= char <= "Z" and ("a" <= previous <= "z" or "0" <= previous <= "9"):
+            cuts.append(length)
+        piece = _clean(char.lower(), invisible)
+        out.append(piece)
+        length += len(piece)
+        previous = char
+    return "".join(out), cuts
 
 
 def _lineage_key(model: str) -> str:
@@ -239,13 +344,21 @@ def _validated_lineage(lineage: Mapping[str, str]) -> dict[str, str]:
     if not isinstance(lineage, Mapping):
         raise TypeError(f"lineage must be a mapping of tag to base model id, got {type(lineage).__name__}")
     out: dict[str, str] = {}
+    declared_as: dict[str, str] = {}
     for tag, base in lineage.items():
         if not isinstance(base, str) or not base.strip():
             raise ValueError(f"lineage[{tag!r}] must be a non-empty string naming a base model, got {base!r}")
         key = _lineage_key(tag)
         if not key:
             raise ValueError("lineage keys must be non-empty model tags")
+        _check_name(base)
+        if key in out:
+            raise ValueError(
+                f"lineage keys {declared_as[key]!r} and {tag!r} name the same model (both read as {key!r}); "
+                "declare each model once"
+            )
         out[key] = base.strip()
+        declared_as[key] = tag
     return out
 
 
@@ -256,7 +369,8 @@ def register_lineage(lineage: Mapping[str, str]) -> None:
     function in this module. A later registration replaces an earlier one for the
     same key, and a mapping passed to a single call replaces the registry's entry
     for the same key. The mapping is validated before anything is stored, so a
-    bad entry leaves the registry unchanged. The registry is process-global
+    bad entry leaves the registry unchanged. Two keys that read as the same model
+    once cleaned (``Tune`` and ``tune:v2``) raise ``ValueError``. The registry is process-global
     state; libraries that call this module should take a ``lineage`` argument
     instead of registering.
     """
@@ -332,6 +446,56 @@ def _name_makers(name: str) -> tuple[str | None, tuple[str, ...]]:
     return leading, tuple(makers)
 
 
+def _split_at(text: str, cuts: list[int]) -> list[str]:
+    """``text`` cut at the (ascending) offsets in ``cuts``."""
+    bounds = [0, *cuts, len(text)]
+    return [text[low:high] for low, high in zip(bounds, bounds[1:])]
+
+
+def _camel_makers(name: str, cuts: list[int]) -> tuple[str, ...]:
+    """Makers mentioned by words that a camel-case boundary starts or ends (``DistillQwen``, ``DeepSeekV3``).
+
+    ``cuts`` are the boundary offsets in the lowercase ``name``. Lowercasing
+    glues ``DistillQwen`` into one word, so a token is also read from every
+    boundary, and every token is also read as if it ended at each of the next
+    ``_CAMEL_REACH`` boundaries: ``DeepSeekV3`` has a boundary inside ``DeepSeek``,
+    so the word is read as ending at the one after it. This scan adds mentions;
+    it never places a name.
+    """
+    boundaries = set(cuts)
+    makers: list[str] = []
+    for start in sorted(boundaries.union(_token_starts(name))):
+        ends = [cut for cut in cuts if cut > start][:_CAMEL_REACH]
+        views = [name[:end] for end in ends]
+        if start in boundaries:
+            views.append(name)
+        for view in views:
+            maker = _prefix_family(view, start) or _mention_family(view, start)
+            if maker is not None and maker not in makers:
+                makers.append(maker)
+    return tuple(makers)
+
+
+def _name_mentions(model: str, invisible: str) -> tuple[str | None, tuple[str, ...]]:
+    """``(family the name begins with, makers the name, its camel-case words and its tag mention)``.
+
+    ``invisible`` is what an invisible (``Cf``) character becomes, see ``_clean``.
+    """
+    cased = _clean(model, invisible).strip().rpartition("/")[2]
+    lowered, cuts = _lower_with_cuts(cased, invisible)
+    name, _, tag = lowered.partition(":")
+    leading, makers = _name_makers(name)
+    if cuts:
+        # Two camel-case readings, both only adding mentions: every boundary written as a
+        # hyphen (CommandR is command-r), and words that may end at a later boundary
+        # (DeepSeekV3: the word DeepSeek has a boundary inside it).
+        hyphenated = "-".join(_split_at(lowered, cuts))
+        makers = tuple(dict.fromkeys((*makers, *_name_makers(hyphenated)[1], *_camel_makers(lowered, cuts))))
+    if tag:
+        makers = tuple(dict.fromkeys((*makers, *_name_makers(tag)[1])))
+    return leading, makers
+
+
 def _resolve(model: str, merged: Mapping[str, str]) -> tuple[str | None, tuple[str, ...]]:
     """``(family or None, makers the final name mentions)`` for ``model``.
 
@@ -352,16 +516,13 @@ def _resolve(model: str, merged: Mapping[str, str]) -> tuple[str | None, tuple[s
     for _ in range(_MAX_LINEAGE_HOPS + 1):  # N declared hops need N + 1 lookups: the last finds no entry
         base = _declared_base(current, merged)
         if base is None:
-            leading, makers = _name_makers(_normalize(current))
-            # Camel case ("DistillQwen") is split in a second scan, because lowercasing
-            # glues the words; this scan adds mentions, it never places the name.
-            raw_last = _clean(current).strip().rpartition("/")[2]
-            camel = _CAMEL_BOUNDARY.sub("-", raw_last).lower()
-            if camel != raw_last.lower():
-                makers = tuple(dict.fromkeys((*makers, *_name_makers(camel)[1])))
-            tag = _split_tag(current)[1]
-            if tag:
-                makers = tuple(dict.fromkeys((*makers, *_name_makers(tag)[1])))
+            leading, makers = _name_mentions(current, "")
+            if _clean(current, " ") != _clean(current, ""):
+                # An invisible character may stand where a person would put a separator
+                # (llama3 + zero-width space + qwen3), or sit inside a word (qw + zero-width
+                # space + en). The first scan deleted it; read it also as a separator, and
+                # keep every maker either reading finds. Only the first reading places a name.
+                makers = tuple(dict.fromkeys((*makers, *_name_mentions(current, " ")[1])))
             return (leading if len(makers) == 1 else None), makers
         key = _lineage_key(base)
         if key in seen:
@@ -395,6 +556,7 @@ def model_family(model: str, *, lineage: Mapping[str, str] | None = None) -> str
     that as unknown. When the normalized name of such a model is itself a family
     label (``mistral:7b-llama2`` normalizes to ``mistral``), it is returned with
     ``unknown:`` in front, so an unplaced name never reads as a known family.
+    A name longer than 512 characters raises ``ValueError``.
     """
     family, _ = _resolve(model, _merged(lineage))
     if family is not None:
@@ -411,7 +573,9 @@ def assert_independent(proposer: str, critic: str, *, lineage: Mapping[str, str]
     ``lineage`` or pass a maker label such as ``"alibaba"``), including when a
     name mentions more than one maker, and :class:`SameFamilyError` when both
     resolve to the same family. Both are subclasses of
-    :class:`FamilyIndependenceError`. Call it before the critic sees the draft.
+    :class:`FamilyIndependenceError`. A model name (or a lineage key or base)
+    longer than 512 characters raises ``ValueError``; the critic is not called
+    either way. Call it before the critic sees the draft.
     """
     merged = _merged(lineage)
     resolved = [(role, name, *_resolve(name, merged)) for role, name in (("proposer", proposer), ("critic", critic))]

@@ -28,7 +28,8 @@ proxy note below). No network, except through the critic you choose:
 `http://localhost:11434`) carrying the model name, one user message that holds
 the instructions, the signal messages, the draft and, when you pass one, the
 `trajectory_summary`, plus `stream`, `format` and `options.temperature`, and
-nothing else; `CallableCritic` sends whatever your function sends.
+nothing else (unless you pass your own `handlers`, see the proxy note below);
+`CallableCritic` sends whatever your function sends.
 
 ## The two invariants
 
@@ -48,8 +49,11 @@ nothing else; `CallableCritic` sends whatever your function sends.
    sees the draft. Fine-tunes resolve through a lineage you declare (tag to base
    model).
 
-Two smaller rules go with them. A critic answer that is not valid JSON, is not an
+Three smaller rules go with them. A critic answer that is not valid JSON, is not an
 object, or names an unknown decision becomes `revise`, never `accept`. The
+`reasons` of a custom critic are normalized by the loop: one string is one reason
+(not one per letter), `None` is no reason, bytes and a mapping count as one
+reason, and any other iterable is read item by item, each item through `str`. The
 shadow recorder only appends JSON lines and changes nothing. One convention is
 not enforced: for a multi-step output, `run` takes a `trajectory_summary`
 parameter and passes whatever text you give it to the critic. It does not check
@@ -160,7 +164,9 @@ overrides a misleading name, and it is trusted as given. Its values may be a
 base model id or a label: the maker labels (`alibaba`, `google`, `meta`, ...) and
 the older words for a model line (`qwen`, `gemma`, `llama`, `claude`, `gpt-oss`)
 all map through the same table, so `assert_independent("qwen", ...)` works. A
-key ignores the `:tag` (`deepseek-r1` covers every `deepseek-r1:<tag>`). A
+key ignores the `:tag` (`deepseek-r1` covers every `deepseek-r1:<tag>`), so two
+keys that read as the same model once cleaned (`Tune` and `tune:v2`) raise
+`ValueError` instead of one silently replacing the other. A
 lineage that loops back on itself, or runs over 8 declared hops, raises
 `ValueError`, not a `FamilyIndependenceError`.
 
@@ -180,21 +186,38 @@ mentions only one maker, so it is not ambiguous. Two kinds of token also count a
 a mention without placing the name: a maker word from the label list above
 (`qwen3-openai-tune` mentions two makers), the OpenAI forms `gpt`, `chatgpt` and
 glued `gpt4`, `gpt4o`, `gpt35` anywhere in a name (`llama-3-8b-chatgpt-distill`),
-and any token that ends in `gemma` (`codegemma` and variants the table does not
+and any token that ends in `gemma` (`acmegemma` and variants the table does not
 know), which counts as Google. A name that begins with one of these is still
-unknown (`meta-foo`, `codegemma:7b`, `gpt4-x-alpaca`), and a word that only
+unknown (`meta-foo`, `acmegemma:7b`, `gpt4-x-alpaca`), and a word that only
 contains a family name (`dolphin`, `kayak`, `gptq`) is not a mention. A second
 scan also splits camel case, so `DistillQwen` and `DistilQwen2.5` mention Qwen
-while the lowercase spelling `distillqwen` is one word and does not. The name
-decides the family; the tag is only searched for a second maker.
+while the lowercase spelling `distillqwen` is one word and does not. A capital
+that follows another capital does not start a new word, so the Llama in
+`QwenZLlama` is not seen; declare the lineage of such a name. That scan
+also reads a maker word that has a capital inside it (`DeepSeek`, `QwQ`,
+`ChatGLM`) as ending at a later boundary, so `Qwen3-8B-DeepSeekV3.1-Distill` and
+`llama3-DistillQwQ` mention two makers. The name decides the family; the tag is
+only searched for a second maker. A model alias of your own that is spelled
+exactly like a name in the table (for example `command`, which is Cohere's) is
+placed as that maker even though it is your tag; declare its lineage if it is
+something else.
 
-Before any of this, a name is normalized with Unicode NFKC and its invisible and
-combining characters (format characters such as a zero-width space, a soft hyphen
-or a bidi mark, and combining marks) are removed, so full-width and
-mathematical-alphabet spellings (full-width `qwen`) and zero-width insertions
-(`qw` + U+200B + `en`) are seen. A combining accent that NFKC composes with its
+Before any of this, a name is normalized with Unicode NFKC, and its combining
+marks are removed (also after lowercasing, because a dotted capital I lowercases
+to `i` plus a combining mark), so full-width and mathematical-alphabet spellings
+(full-width `qwen`) are seen. A symbol that NFKC would spell out as several
+characters, such as the trademark sign (U+2122, which becomes `TM`), is read as a
+separator, so `Llama` + trademark sign + ` 3.1` reads as `llama`, then `3.1`; a symbol that
+NFKC turns into one letter (a circled `q`) is that letter. Invisible format
+characters (a zero-width space, a soft hyphen, a bidi mark and the like) are read
+both ways, and a maker found by either reading counts: deleted, so `qw` +
+U+200B + `en` is `qwen`; and as a separator, so `llama3` + U+200B + `qwen3` is two
+words that name two makers. Only the deleted reading places a name. A combining
+accent that NFKC composes with its
 letter (`e` plus a combining acute becomes the letter e-acute) makes a different
-letter and is not undone. **Look-alike letters from another script are not handled:** a
+letter and is not undone. A model name, a lineage key or a lineage base longer
+than 512 characters raises `ValueError` instead of being read.
+**Look-alike letters from another script are not handled:** a
 Cyrillic or Greek letter standing in for a Latin one (`qw`, a Cyrillic small ie, `n`)
 is a different letter, NFKC does not map it, and the guard has no table of
 confusable characters, so such a spelling hides its maker. The same holds for
@@ -216,7 +239,8 @@ accepts only `http` and `https` base URLs, and refuses one with credentials, a
 query or a fragment. The request body holds the model name, one user message (the
 instructions, the signal messages, the draft and, when you pass one, the
 `trajectory_summary`), `"stream": false`, `"format": "json"` and
-`options.temperature`; no credential is sent and nothing else is added. The
+`options.temperature`; by default no credential is sent and nothing else is
+added (a handler you pass can add anything, see below). The
 response is read up to 4 MiB; a longer one raises `ValueError`. A connection
 error, a timeout or an HTTP error status propagates as the exception that
 `urllib` (or `http.client`, for a malformed response or a bad port) raises,
@@ -225,17 +249,51 @@ because no critic ran.
 `timeout_s` (default 120, at most one day, finite) is the socket timeout `urllib`
 applies to each blocking operation: connecting, sending, each receive; it does
 not cover name resolution. It is not a deadline for the whole call, so a server
-that keeps sending slowly can run past it, up to the 4 MiB limit. `urllib` follows redirects: a redirect answer is
-followed with a request that carries no body (and a `307` or `308` is raised as
-an error), so the draft goes to `base_url` only.
+that keeps sending slowly can run past it, up to the 4 MiB limit. A redirect is
+followed only when it leads to the same scheme, host and port as the request (a
+redirect to another host, another port or another scheme such as `ftp://` raises
+`urllib.error.HTTPError`), and then with a request that carries no body (a `307`
+or `308` is raised as an error), so with no extra `handlers` the draft goes to
+`base_url` only.
+
+An `HTTPError` that leaves `critique` (a refused redirect, an error status) keeps
+the server's error text: the first 64 KiB of the body are read and the connection
+is closed, and the error you get carries them in an in-memory `fp`, so `read()`
+returns them. As with any `HTTPError`, close it (`error.close()`, or a `with`
+block) when you are done.
 
 **Proxy note:** `urllib.request` honours the standard `<scheme>_proxy`
-environment variables (such as `http_proxy`) when they are set, reading them when
-it builds its default opener at the first request in the process, as the
+environment variables (such as `http_proxy`) when they are set, as the
 [Python documentation](https://docs.python.org/3/library/urllib.request.html)
-describes. A request to a local server can therefore be sent through a proxy
-unless `no_proxy` covers the host name you use (`no_proxy=localhost` does not
-cover `127.0.0.1`). For any other provider, wrap its SDK call:
+describes. `OllamaCritic` builds its own opener on every `critique` call, so it
+reads them at each call. **It does not use an opener installed with
+`urllib.request.install_opener`** (0.1.0 did; 0.1.1 does not), so an installed
+opener that kept a local server off the proxy no longer does. A request to a local
+server can therefore be sent through a proxy, and the draft with it, unless one of
+these keeps the host off the proxy. Either set `no_proxy` to the exact host string
+you use (`no_proxy=127.0.0.1` for `http://127.0.0.1:11434`; `no_proxy=localhost`
+does not cover `127.0.0.1`), or pass handlers to the critic:
+
+```python no-run
+import urllib.request
+
+from grounded_critic import OllamaCritic
+
+critic = OllamaCritic("gemma3:27b", handlers=[urllib.request.ProxyHandler({})])  # no proxy at all
+```
+
+`handlers` takes a list or tuple of `urllib.request` handler instances (a custom
+CA context, an authentication handler). They are added to the default ones and
+replace a default of the same kind; the same objects are used for every call.
+**Handlers are trusted code that you supply.** The library refuses the obvious
+ways to take over redirects, an `HTTPRedirectHandler` or a handler with an
+`http_error_301`, `_302`, `_303`, `_307` or `_308` method (`ValueError`), and
+anything that is not a handler instance (`TypeError`). It does not and cannot
+check what a handler does: a `ProxyHandler` sends the request to its proxy, a
+handler can rewrite the URL or add headers or credentials, and an
+`HTTPErrorProcessor` can follow redirects itself. With no extra handlers the
+same-origin check applies to every redirect; with handlers, what is sent where is
+up to them. For any other provider, wrap its SDK call:
 `CallableCritic("<model name>", lambda prompt: sdk_complete(prompt))`. The
 `model` string is what the family check sees, so it must name the model that
 actually answers.
@@ -302,7 +360,7 @@ defaults are planning figures, not measurements: set your own.
   suggested a problem. It does not mean the draft was checked and found fine.
   What the signals can catch is exactly what your deterministic checks can catch.
 * **The family table is a heuristic over names.** `family.py` holds an ordered
-  table of name prefixes, written on 2026-12-09, and a name is placed by its
+  table of name prefixes, written on 2026-12-09 and extended on 2026-12-10, and a name is placed by its
   prefix at a word boundary (`phish` is not `phi`; `llamafile` is not `llama`).
   A model released since, or a name the table does not list, is unknown, and an
   unknown name raises. A name can also be misleading: a fine-tune whose tag
@@ -320,49 +378,64 @@ defaults are planning figures, not measurements: set your own.
   and is labelled `meta`. A republished or tuned model keeps the style of the
   model it came from, so a maker named only in the `org/` part of a hub id is
   neither the label nor scanned for a second maker.
-* **Where the maker labels were checked.** On 2026-12-09, each label was
+* **Where the maker labels were checked.** On 2026-12-09 (the names added in
+  0.1.1: 2026-12-10), each label was
   checked against a page of the maker, or of its model project, that presents the
   model line: OpenAI
   ([gpt-oss](https://openai.com/index/introducing-gpt-oss/),
   [o3 and o4-mini](https://openai.com/index/introducing-o3-and-o4-mini/),
-  [gpt-audio](https://developers.openai.com/api/docs/models/gpt-audio)),
+  [gpt-audio](https://developers.openai.com/api/docs/models/gpt-audio); added in
+  0.1.1, all on OpenAI's [model list](https://developers.openai.com/api/docs/models/all)
+  and each id's own page under `developers.openai.com/api/docs/models/`:
+  `gpt-image`, `gpt-realtime`, `codex-mini`, `text-embedding-3`, `whisper-1`,
+  `davinci-002` and `babbage-002`, and `text-davinci-003` on its
+  [deprecations page](https://developers.openai.com/api/docs/deprecations)),
   Google DeepMind ([Gemma](https://deepmind.google/models/gemma/),
-  [Gemini](https://deepmind.google/models/gemini/); the Gemma variants on its
+  [Gemini](https://deepmind.google/models/gemini/);
+  [CodeGemma](https://deepmind.google/models/gemma/codegemma/),
+  [MedGemma](https://deepmind.google/models/gemma/medgemma/) and
+  [TxGemma](https://deepmind.google/models/gemma/txgemma/), added in 0.1.1; the Gemma variants on its
   [model list](https://gemma.ai/models/): ShieldGemma, FunctionGemma,
   [EmbeddingGemma](https://gemma.ai/models/embeddinggemma/),
   [PaliGemma](https://gemma.ai/models/paligemma/); CellGemma, DolphinGemma,
   TranslateGemma and T5Gemma on the full version of the DeepMind Gemma page,
   which a shorter version of the same address omits),
-  Anthropic ([Claude models](https://platform.claude.com/docs/en/about-claude/models/overview),
+  Anthropic ([Claude models](https://platform.claude.com/docs/en/models/overview),
   "developed by Anthropic"), Meta
   ([Llama 3.1](https://ai.meta.com/blog/meta-llama-3-1/),
   [Code Llama](https://ai.meta.com/blog/code-llama-large-language-model-coding/)),
-  Alibaba Cloud ([Qwen](https://www.alibabacloud.com/en/solutions/generative-ai/qwen);
+  Alibaba Cloud ([Qwen](https://www.alibabacloud.com/en/solutions/generative-ai/qwen?_p_lc=1);
   QwQ from the Qwen team's [blog](https://qwenlm.github.io/blog/qwq-32b/),
   [QVQ](https://qwenlm.github.io/blog/qvq-72b-preview/)),
-  [Mistral](https://docs.mistral.ai/getting-started/models/models_overview/)
-  (Magistral, Ministral, Codestral, Devstral, Pixtral, Voxtral), [DeepSeek](https://api-docs.deepseek.com/),
+  [Mistral](https://docs.mistral.ai/models)
+  (Magistral, Ministral, Codestral, Devstral, Pixtral, Voxtral; added in 0.1.1, from the
+  same page: `open-mistral-7b`, `open-mistral-nemo`, `open-mixtral-8x7b`,
+  `open-mixtral-8x22b`, `open-codestral-mamba` and Mathstral),
+  [DeepSeek](https://api-docs.deepseek.com/),
   NVIDIA ([Nemotron](https://www.nvidia.com/en-us/ai-data-science/foundation-models/nemotron/);
   the `NVIDIA-Nemotron-` naming on its
   [Hugging Face page](https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16)),
   Z.ai ([GLM](https://docs.z.ai/guides/llm/glm-4.5); its
   [Hugging Face organisation](https://huggingface.co/zai-org) reads "Zhipu AI
   (Z.ai)" and hosts [ChatGLM](https://huggingface.co/zai-org/chatglm3-6b)),
-  [Microsoft](https://azure.microsoft.com/en-us/products/phi) (Phi),
+  [Microsoft](https://azure.microsoft.com/en-us/products/ai-foundry/models/phi) (Phi),
   [IBM](https://www.ibm.com/granite) (Granite), Ai2 ([Olmo](https://allenai.org/olmo),
   [Molmo](https://allenai.org/blog/molmo)), Cohere
   ([Command R](https://docs.cohere.com/docs/command-r),
   [Command A](https://docs.cohere.com/docs/command-a),
   [`c4ai-command-r`](https://huggingface.co/CohereLabs/c4ai-command-r-plus) on
-  its Hugging Face organisation, [Aya](https://cohere.com/research/aya)) and
+  its Hugging Face organisation, [Aya](https://cohere.com/research/aya); added in
+  0.1.1: [`c4ai-command-a`](https://huggingface.co/CohereLabs/c4ai-command-a-03-2025),
+  "built by Cohere", and the whole names `command`, `command-light`,
+  `command-nightly` and `command-light-nightly` on Cohere's [model list](https://docs.cohere.com/docs/models)) and
   Moonshot AI ([Kimi K2](https://github.com/MoonshotAI/Kimi-K2), "created by
-  Moonshot AI").
+  Moonshot AI"; added in 0.1.1: `moonshot-v1` on its
+  [model list](https://platform.kimi.ai/docs/models.md)).
   **Left out because the maker could not be confirmed from such a page:** Grok
   (xAI's old company address now leads to another company's site, and no page
-  reached states that xAI makes it) and CodeGemma (not named on the Google pages
-  reached). Other names that fit
-  the same pattern are simply not listed (for example the Gemma variant for
-  health research, Janus, Orca, Mamba-Codestral): they are unknown. The guard
+  reached states that xAI makes it). Other names that fit
+  the same pattern are simply not listed (for example Janus, Orca,
+  Mamba-Codestral, `whisper-large-v3`): they are unknown. The guard
   refuses every unknown name until you declare a lineage, which costs one line.
   An unknown Gemma variant is unknown only as the first token of a name; later
   in a name it still counts as a Google mention (see above), and `model_family`
@@ -422,8 +495,8 @@ defaults are planning figures, not measurements: set your own.
   processes appending to one path are not coordinated.
 * **The lineage registry is process-global state.** `register_lineage` is a
   convenience for applications; a library should pass `lineage=` instead.
-* **Tested on Linux only**, with Python 3.10, 3.11, 3.12 and 3.14 (3.13 was not
-  run). `mypy --strict --python-version 3.10` passes on `src/` and `examples/`.
+* **Tested on Linux only**, with Python 3.10, 3.11, 3.12, 3.13 and 3.14.
+  `mypy --strict --python-version 3.10` passes on `src/` and `examples/`.
   The workflow in this repository runs 3.10, 3.11 and 3.12 from the source tree
   (`PYTHONPATH=src`) with only pytest installed: it does not build the package
   and does not run mypy. The source distribution carries its tests and example,
@@ -479,12 +552,14 @@ pip install -e '.[test]'
 python -m pytest tests/
 ```
 
-The tests use no network: a fixture in `tests/conftest.py` makes every socket
-connection fail, and `urllib.request.urlopen` is replaced by a recording fake in
-the transport tests, so the request URL, payload and timeout are asserted without
-a server. A test imports the package in a fresh interpreter and checks that no
-third-party module is loaded. Every `python` block in this README (except the
-one marked `no-run`) and `examples/basic.py` are executed by the tests, and the
+The tests reach no machine outside the one they run on: a fixture in
+`tests/conftest.py` makes every socket connection fail, and the transport tests
+replace `urllib.request.OpenerDirector.open` with a recording fake, so the request
+URL, payload and timeout are asserted without a server. The redirect tests talk to
+stand-in servers that they start on `127.0.0.1` themselves, under a second fixture
+that allows connections to `127.0.0.1` and to nothing else. A test imports the
+package in a fresh interpreter and checks that no third-party module is loaded. Every `python` block in this README (except the
+two marked `no-run`) and `examples/basic.py` are executed by the tests, and the
 output printed under a block is compared with what it prints. Model names such as
 `gemma3:27b` are used only as strings; no model is called.
 

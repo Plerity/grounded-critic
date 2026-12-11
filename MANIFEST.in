@@ -1,3 +1,4 @@
 include SECURITY.md
+include CHANGELOG.md
 recursive-include tests *.py
 recursive-include examples *.py

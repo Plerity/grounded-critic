@@ -172,6 +172,35 @@ class TestGroundedCritique:
         assert verdict.reasons[0] == "looks good"
         assert "unrecognized decision 'approve'" in verdict.reasons[-1]
 
+    @pytest.mark.parametrize(
+        ("returned", "expected"),
+        [
+            ("abc", ("abc",)),  # one string is one reason, not three letters
+            ("", ("",)),
+            (b"abc", ("b'abc'",)),
+            (None, ()),
+            (["one", "two"], ("one", "two")),
+            (("one",), ("one",)),
+            ([], ()),
+            ([1, None], ("1", "None")),
+            ({"why": "x"}, ("{'why': 'x'}",)),
+            (7, ("7",)),
+            ((reason for reason in ("g1", "g2")), ("g1", "g2")),
+        ],
+    )
+    def test_the_reasons_of_a_custom_critic_are_normalized(self, returned: object, expected: tuple[str, ...]) -> None:
+        critic = RecordingCritic(model="gemma3:27b", decision="reject", reasons=returned)  # type: ignore[arg-type]
+        verdict = _run(VerifierLoop(critic=critic))
+        assert verdict.decision == "reject"
+        assert verdict.reasons == expected
+
+    def test_normalized_reasons_come_before_the_unrecognized_decision_note(self) -> None:
+        critic = RecordingCritic(model="gemma3:27b", decision="approve", reasons="looks good")  # type: ignore[arg-type]
+        verdict = _run(VerifierLoop(critic=critic))
+        assert verdict.decision == "revise"
+        assert verdict.reasons[0] == "looks good"
+        assert len(verdict.reasons) == 2
+
     @pytest.mark.parametrize("bad", ["abc", None, {"source": "x"}, 5])
     def test_a_provider_returning_non_signals_is_a_type_error_before_any_check_or_call(
         self, bad: object, family_checks: list[tuple[str, str]]

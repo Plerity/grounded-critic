@@ -36,7 +36,7 @@ from grounded_critic.shadow import record_verdict, run_shadow
 from grounded_critic.signals import Signal, SignalProvider, StaticSignalProvider, signals_from_checks
 from grounded_critic.verdict import DECISIONS, VerifierVerdict
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "DECISIONS",
